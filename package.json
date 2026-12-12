@@ -4,6 +4,7 @@
   "private": true,
   "main": "main.js",
   "scripts": {
+    "install:vault": "node scripts/install-local.mjs",
     "build": "node esbuild.config.mjs",
     "dev": "node esbuild.config.mjs --watch",
     "test": "vitest run",

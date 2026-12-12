@@ -15,11 +15,15 @@ const host = vi.hoisted(() => {
   const data = new Map<string, string>();
   const notices: string[] = [];
   const files = [file];
+  const commands = new Map<string, string>();
+  const registerView = vi.fn();
+  const addRibbonIcon = vi.fn();
   const events = {
     rename: (_file: File, _oldPath: string) => {},
     sync: async () => {},
   };
   const vault = {
+    getFileByPath: (path: string) => files.find(note => note.path === path),
     getMarkdownFiles: () => files,
     cachedRead: async (note: File) => note.markdown,
     on: (event: 'rename', handler: typeof events.rename) => { events[event] = handler; },
@@ -40,18 +44,55 @@ const host = vi.hoisted(() => {
     async loadData() { return {}; }
     registerEvent() {}
     addSettingTab() {}
-    addCommand(command: { callback: typeof events.sync }) { events.sync = command.callback; }
+    registerView = registerView;
+    addRibbonIcon = addRibbonIcon;
+    addCommand(command: { id: string; name: string; callback: typeof events.sync }) {
+      commands.set(command.id, command.name);
+      if (command.id === 'sync-vocabulary-index') events.sync = command.callback;
+    }
   }
-  return { Plugin, File, events, file, files, data, notices };
+  return { Plugin, File, events, file, files, data, notices, commands, registerView, addRibbonIcon };
 });
 
 vi.mock('obsidian', () => ({
   Plugin: host.Plugin,
+  ItemView: class {},
   TFile: host.File,
   PluginSettingTab: class {},
   Notice: class { constructor(message: string) { host.notices.push(message); } },
   getAllTags: (cache: { tags: string[] }) => cache.tags,
 }));
+
+it('registers review entry points and loads both presentations from indexed Markdown', async () => {
+  const plugin: Reweave = Reflect.construct(Reweave, []);
+  host.file.markdown = ['说话', '![[en/speak.mp3]]', '- I **speak** English.', '- Can you **speak** to him?'].join('\n');
+  await plugin.onload();
+  expect(host.registerView).toHaveBeenCalledWith('reweave-review-view', expect.any(Function));
+  const view = host.registerView.mock.calls[0]![1]({});
+  expect(view.getDisplayText()).toBe('Reweave');
+  expect(view.getIcon()).toBe('layers');
+  expect(host.addRibbonIcon).toHaveBeenCalledWith('layers', 'Open review sidebar', expect.any(Function));
+  expect([...host.commands.values()].sort()).toEqual([
+    'Open review in focus tab', 'Open review sidebar', 'Sync vocabulary index',
+  ]);
+  await host.events.sync();
+  const [first, second] = plugin.session.schedule.queue;
+  const attempt = plugin.session.current!;
+  const sidebar = plugin.currentPresentation(attempt);
+  expect(plugin.currentPresentation(attempt)).toBe(sidebar);
+  expect((await sidebar).attemptId).toBe(attempt.attemptId);
+  expect((await plugin.loadCardPresentation(first!, 'a')).front).toEqual({ kind: 'recognition', headword: 'speak' });
+  const card = await plugin.loadCardPresentation(second!, 'b');
+  expect(card.front).toEqual({ kind: 'cloze', sentences: ['I ____ English.', 'Can you ____ to him?'], prompt: '同一目标词' });
+  expect(card.back).toMatchObject({ notePath: host.file.path, audioLinks: ['en/speak.mp3'] });
+  expect(card.back.bodyMarkdown).not.toContain('.mp3');
+  plugin.session.flip();
+  await plugin.session.rate(3);
+  expect((await plugin.sessionStore.loadAllEvents()).events).toHaveLength(1);
+  await plugin.session.undo();
+  expect((await plugin.loadSchedule()).queue).toEqual([first, second]);
+  host.data.clear();
+});
 
 it('loads safe daily limits and preserves an explicit zero', () => {
   expect(loadSettings({ dailyReviewLimit: -1, dailyNewLimit: 0.5 }))
