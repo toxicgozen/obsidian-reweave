@@ -1,4 +1,6 @@
 import { getAllTags, Notice, Plugin, TFile } from 'obsidian';
+import { buildCardPresentation, ReviewSessionController, type ReviewCardPresentation } from './domain/review-session';
+import { REWEAVE_VIEW_TYPE, ReviewView } from './ui/review-view';
 import { REVIEW_PROFILE, type FlagAmbiguousEvent, type ReviewEvent } from './domain/events';
 import { contentHash } from './domain/hash';
 import { exerciseKinds, parseVocabNote } from './domain/parser';
@@ -19,6 +21,15 @@ export default class Reweave extends Plugin {
   settings = loadSettings(null);
   private registry = createEmptyRegistry();
   private queue = Promise.resolve();
+  private registryStore!: RegistryStore;
+  readonly session = new ReviewSessionController(generateId, event =>
+    this.sessionStore.appendEvent(event.sessionId, event));
+  readonly views = new Set<ReviewView>();
+  private presentation?: { attemptId: string; card: Promise<ReviewCardPresentation> };
+  ambiguities = 0;
+  malformedLines = 0;
+  refreshing = false;
+  refreshFailed = false;
   sessionStore!: SessionStore;
   private lastSubmission?: { attemptId: string; result: Promise<AppendResult> };
 
@@ -26,44 +37,122 @@ export default class Reweave extends Plugin {
     this.settings = loadSettings(await this.loadData());
     const { vault } = this.app;
     const dir = this.manifest.dir ?? `${vault.configDir}/plugins/${this.manifest.id}`;
-    const store = new RegistryStore(vault.adapter, dir);
+    this.registryStore = new RegistryStore(vault.adapter, dir);
     this.sessionStore = new SessionStore(vault.adapter, dir);
-    this.registry = await store.load();
+    this.registry = await this.registryStore.load();
     this.addSettingTab(new ReweaveSettingsTab(this));
 
-    const update = (run: () => Promise<void>) => {
-      this.queue = this.queue.then(run).catch(error => {
-        console.error(error);
-        new Notice('Reweave index update failed. ' + String(error));
-      });
-      return this.queue;
-    };
-    const save = async (next: RegistryState) => {
-      await store.save(next);
-      this.registry = next;
-    };
+    this.registerView(REWEAVE_VIEW_TYPE, leaf => new ReviewView(leaf, this));
+    this.addRibbonIcon('layers', 'Open review sidebar', () => this.activateView('sidebar'));
+    this.addCommand({ id: 'open-review-sidebar', name: 'Open review sidebar', callback: () => this.activateView('sidebar') });
+    this.addCommand({ id: 'open-review-tab', name: 'Open review in focus tab', callback: () => this.activateView('tab') });
 
     this.registerEvent(vault.on('rename', (file, oldPath) => {
       if (!(file instanceof TFile)) return;
       const { path, basename } = file;
-      void update(async () => {
+      void this.update(async () => {
         const next = applyRename(this.registry, oldPath, path, basename);
-        if (next !== this.registry) await save(next);
-      });
+        if (next !== this.registry) await this.saveRegistry(next);
+      }).catch(() => new Notice('Reweave 索引更新失败'));
     }));
 
     this.addCommand({
       id: 'sync-vocabulary-index',
       name: 'Sync vocabulary index',
-      callback: () => update(async () => {
-        const notes = await this.scan();
-        const { state, ambiguities } = reconcileNotes(this.registry, notes, generateId);
-        await save(state);
-        const active = state.entries.filter(entry => entry.status === 'active');
-        const count = active.reduce((sum, entry) => sum + exerciseIds(entry).length, 0);
-        new Notice(`Reweave · ${active.length} active notes · ${count} exercises · ${ambiguities.length} pending matches`);
-      }),
+      callback: () => this.refresh(true),
     });
+  }
+
+  private update<T>(run: () => Promise<T>) {
+    const task = this.queue.then(run);
+    this.queue = task.then(() => {}, error => console.error(error));
+    return task;
+  }
+
+  private async saveRegistry(state: RegistryState) {
+    await this.registryStore.save(state);
+    this.registry = state;
+  }
+
+  syncIndex() {
+    return this.update(async () => {
+      const { state, ambiguities } = reconcileNotes(this.registry, await this.scan(), generateId);
+      await this.saveRegistry(state);
+      const active = state.entries.filter(entry => entry.status === 'active');
+      return { active, ambiguities: ambiguities.length };
+    });
+  }
+
+  redraw() {
+    if (this.presentation?.attemptId !== this.session.current?.attemptId) this.presentation = undefined;
+    for (const view of this.views) void view.render();
+  }
+
+  currentPresentation({ itemId, attemptId }: { itemId: ExerciseId; attemptId: string }) {
+    if (this.presentation?.attemptId !== attemptId) {
+      this.presentation = { attemptId, card: this.loadCardPresentation(itemId, attemptId) };
+    }
+    return this.presentation.card;
+  }
+
+  async refresh(notify = false) {
+    if (this.refreshing || this.session.state === 'submitting' || this.session.state === 'save-error') return;
+    this.refreshing = true;
+    this.refreshFailed = false;
+    this.redraw();
+    try {
+      const { active, ambiguities } = await this.syncIndex();
+      const ids = active.flatMap(exerciseIds);
+      const { events, malformedLines } = await this.sessionStore.loadAllEvents();
+      this.ambiguities = ambiguities;
+      this.malformedLines = malformedLines.length;
+      this.session.start(events, ids, this.settings);
+      if (notify) new Notice(`Reweave · ${active.length} active notes · ${ids.length} exercises · ${ambiguities} pending matches`);
+    } catch {
+      this.refreshFailed = true;
+      new Notice('Reweave 同步失败，请重试');
+    } finally {
+      this.refreshing = false;
+      this.redraw();
+    }
+  }
+
+  getEntryForItem(itemId: ExerciseId) {
+    const [id, kind] = itemId.split(':');
+    return this.registry.entries.find(entry => entry.status === 'active' && entry.noteId === id &&
+      entry.kinds.some(value => value === kind));
+  }
+
+  async loadCardPresentation(itemId: ExerciseId, attemptId: string) {
+    await this.queue;
+    const entry = this.getEntryForItem(itemId);
+    const file = entry && this.app.vault.getFileByPath(entry.path);
+    if (!file) throw new Error('Note unavailable');
+    const markdown = await this.app.vault.cachedRead(file);
+    const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter;
+    const parsed = parseVocabNote({ basename: file.basename, markdown, frontmatter });
+    const kind = exerciseKinds(parsed).find(k => itemId === entry.noteId + ':' + k);
+    if (!kind) throw new Error('Exercise unavailable');
+    return buildCardPresentation({ itemId, attemptId, kind, notePath: file.path, markdown, parsed,
+      showPronunciation: this.settings.showPronunciation });
+  }
+
+  async openSourceNote(path: string) {
+    const file = this.app.vault.getFileByPath(path);
+    if (!file) return void new Notice('原笔记未找到');
+    await this.app.workspace.getLeaf('tab').openFile(file, { active: true });
+  }
+
+  async activateView(target: 'sidebar' | 'tab') {
+    const workspace = this.app.workspace;
+    const root = target === 'tab' ? workspace.rootSplit : workspace.rightSplit;
+    const existing = workspace.getLeavesOfType(REWEAVE_VIEW_TYPE).find(leaf => leaf.getRoot() === root);
+    const leaf = existing ?? (target === 'tab' ? workspace.getLeaf('tab') : workspace.getRightLeaf(false));
+    if (!leaf) return;
+    if (!existing) await leaf.setViewState({ type: REWEAVE_VIEW_TYPE, active: true });
+    await workspace.revealLeaf(leaf);
+    workspace.setActiveLeaf(leaf, { focus: true });
+    if (leaf.view instanceof ReviewView) leaf.view.contentEl.focus();
   }
 
   createSessionId() {
