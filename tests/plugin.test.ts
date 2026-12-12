@@ -38,8 +38,42 @@ const host = vi.hoisted(() => {
       write: async (path: string, text: string) => data.set(path, text),
     },
   };
+  const rootSplit = { id: 'root' };
+  const rightSplit = { id: 'right' };
+  type MockLeaf = {
+    root: object;
+    detached: boolean;
+    view?: { contentEl: { focus: () => void } };
+    getRoot: () => object;
+    setViewState: (state: unknown) => Promise<void>;
+    detach: () => void;
+  };
+  let leaves: MockLeaf[] = [];
+  const makeLeaf = (root: object): MockLeaf => {
+    const leaf: MockLeaf = {
+      root,
+      detached: false,
+      getRoot: () => leaf.root,
+      setViewState: async () => {},
+      detach: () => {
+        leaf.detached = true;
+        leaves = leaves.filter(item => item !== leaf);
+      },
+    };
+    leaves.push(leaf);
+    return leaf;
+  };
+  const workspace = {
+    rootSplit,
+    rightSplit,
+    getLeavesOfType: () => [...leaves],
+    getLeaf: () => makeLeaf(rootSplit),
+    getRightLeaf: () => makeLeaf(rightSplit),
+    revealLeaf: async () => {},
+    setActiveLeaf: () => {},
+  };
   class Plugin {
-    app = { vault, metadataCache: { getFileCache: (note: File) => ({ tags: note.tags }) } };
+    app = { vault, workspace, metadataCache: { getFileCache: (note: File) => ({ tags: note.tags }) } };
     manifest = { dir: 'custom/plugins/obsidian-reweave' };
     async loadData() { return {}; }
     registerEvent() {}
@@ -51,7 +85,7 @@ const host = vi.hoisted(() => {
       if (command.id === 'sync-vocabulary-index') events.sync = command.callback;
     }
   }
-  return { Plugin, File, events, file, files, data, notices, commands, registerView, addRibbonIcon };
+  return { Plugin, File, events, file, files, data, notices, commands, registerView, addRibbonIcon, workspace, resetLeaves: () => { leaves = []; } };
 });
 
 vi.mock('obsidian', () => ({
@@ -61,6 +95,7 @@ vi.mock('obsidian', () => ({
   PluginSettingTab: class {},
   Notice: class { constructor(message: string) { host.notices.push(message); } },
   getAllTags: (cache: { tags: string[] }) => cache.tags,
+  setIcon: () => {},
 }));
 
 it('registers review entry points and loads both presentations from indexed Markdown', async () => {
@@ -71,7 +106,7 @@ it('registers review entry points and loads both presentations from indexed Mark
   const view = host.registerView.mock.calls[0]![1]({});
   expect(view.getDisplayText()).toBe('Reweave');
   expect(view.getIcon()).toBe('layers');
-  expect(host.addRibbonIcon).toHaveBeenCalledWith('layers', 'Open review sidebar', expect.any(Function));
+  expect(host.addRibbonIcon).toHaveBeenCalledWith('layers', 'Open Reweave', expect.any(Function));
   expect([...host.commands.values()].sort()).toEqual([
     'Open review in focus tab', 'Open review sidebar', 'Sync vocabulary index',
   ]);
@@ -91,6 +126,20 @@ it('registers review entry points and loads both presentations from indexed Mark
   expect((await plugin.sessionStore.loadAllEvents()).events).toHaveLength(1);
   await plugin.session.undo();
   expect((await plugin.loadSchedule()).queue).toEqual([first, second]);
+
+  // Single-surface sidebar <-> tab handoff detaches the previous panel
+  host.resetLeaves();
+  await plugin.activateView('sidebar');
+  expect(host.workspace.getLeavesOfType()).toHaveLength(1);
+  expect(host.workspace.getLeavesOfType()[0]!.getRoot()).toBe(host.workspace.rightSplit);
+  await plugin.activateView('tab');
+  expect(host.workspace.getLeavesOfType()).toHaveLength(1);
+  expect(host.workspace.getLeavesOfType()[0]!.getRoot()).toBe(host.workspace.rootSplit);
+  await plugin.openDefaultView();
+  expect(host.workspace.getLeavesOfType()).toHaveLength(1);
+  await plugin.activateView('sidebar');
+  expect(host.workspace.getLeavesOfType()).toHaveLength(1);
+  expect(host.workspace.getLeavesOfType()[0]!.getRoot()).toBe(host.workspace.rightSplit);
   host.data.clear();
 });
 

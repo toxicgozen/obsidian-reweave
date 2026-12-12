@@ -1,5 +1,6 @@
 import { getAllTags, Notice, Plugin, TFile } from 'obsidian';
 import { buildCardPresentation, ReviewSessionController, type ReviewCardPresentation } from './domain/review-session';
+import { computeDashboardStats } from './domain/stats';
 import { REWEAVE_VIEW_TYPE, ReviewView } from './ui/review-view';
 import { REVIEW_PROFILE, type FlagAmbiguousEvent, type ReviewEvent } from './domain/events';
 import { contentHash } from './domain/hash';
@@ -28,6 +29,7 @@ export default class Reweave extends Plugin {
   private presentation?: { attemptId: string; card: Promise<ReviewCardPresentation> };
   ambiguities = 0;
   malformedLines = 0;
+  initialized = false;
   refreshing = false;
   refreshFailed = false;
   sessionStore!: SessionStore;
@@ -43,7 +45,7 @@ export default class Reweave extends Plugin {
     this.addSettingTab(new ReweaveSettingsTab(this));
 
     this.registerView(REWEAVE_VIEW_TYPE, leaf => new ReviewView(leaf, this));
-    this.addRibbonIcon('layers', 'Open review sidebar', () => this.activateView('sidebar'));
+    this.addRibbonIcon('layers', 'Open Reweave', () => this.openDefaultView());
     this.addCommand({ id: 'open-review-sidebar', name: 'Open review sidebar', callback: () => this.activateView('sidebar') });
     this.addCommand({ id: 'open-review-tab', name: 'Open review in focus tab', callback: () => this.activateView('tab') });
 
@@ -107,6 +109,7 @@ export default class Reweave extends Plugin {
       this.ambiguities = ambiguities;
       this.malformedLines = malformedLines.length;
       this.session.start(events, ids, this.settings);
+      this.initialized = true;
       if (notify) new Notice(`Reweave · ${active.length} active notes · ${ids.length} exercises · ${ambiguities} pending matches`);
     } catch {
       this.refreshFailed = true;
@@ -143,13 +146,37 @@ export default class Reweave extends Plugin {
     await this.app.workspace.getLeaf('tab').openFile(file, { active: true });
   }
 
+  getDashboardStats(now = new Date()) {
+    return computeDashboardStats({
+      events: [...this.session.allEvents],
+      entries: this.registry.entries,
+      schedule: this.session.schedule,
+      now,
+    });
+  }
+
+  async openDefaultView() {
+    const existing = this.app.workspace.getLeavesOfType(REWEAVE_VIEW_TYPE)[0];
+    if (existing) {
+      await this.app.workspace.revealLeaf(existing);
+      this.app.workspace.setActiveLeaf(existing, { focus: true });
+      if (existing.view instanceof ReviewView) existing.view.contentEl.focus();
+      return;
+    }
+    await this.activateView('sidebar');
+  }
+
   async activateView(target: 'sidebar' | 'tab') {
     const workspace = this.app.workspace;
     const root = target === 'tab' ? workspace.rootSplit : workspace.rightSplit;
-    const existing = workspace.getLeavesOfType(REWEAVE_VIEW_TYPE).find(leaf => leaf.getRoot() === root);
+    const allLeaves = workspace.getLeavesOfType(REWEAVE_VIEW_TYPE);
+    const existing = allLeaves.find(leaf => leaf.getRoot() === root);
     const leaf = existing ?? (target === 'tab' ? workspace.getLeaf('tab') : workspace.getRightLeaf(false));
     if (!leaf) return;
     if (!existing) await leaf.setViewState({ type: REWEAVE_VIEW_TYPE, active: true });
+    for (const other of allLeaves) {
+      if (other !== leaf) other.detach();
+    }
     await workspace.revealLeaf(leaf);
     workspace.setActiveLeaf(leaf, { focus: true });
     if (leaf.view instanceof ReviewView) leaf.view.contentEl.focus();

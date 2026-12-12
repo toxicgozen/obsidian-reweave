@@ -75,13 +75,30 @@ export function buildCardPresentation(input: {
 }
 
 type Phase = 'empty' | 'front' | 'back' | 'submitting' | 'save-error' | 'done';
+export type ScreenMode = 'home' | 'review';
 type Commit = { itemId: ExerciseId; eventId: string; rating: ReviewRating; due: Date };
 type Attempt = { itemId: ExerciseId; attemptId: string };
 
+export interface RoundSummary {
+  completed: number;
+  independent: number;
+  again: number;
+  skipped: number;
+  flagged: number;
+}
+
+function emptyRound(): RoundSummary {
+  return { completed: 0, independent: 0, again: 0, skipped: 0, flagged: 0 };
+}
+
 export class ReviewSessionController {
+  screen: ScreenMode = 'home';
   state: Phase = 'empty';
   current?: Attempt;
   lastCommitted?: Commit;
+  roundTotal = 0;
+  roundStats: RoundSummary = emptyRound();
+  lastRoundSummary?: RoundSummary;
   schedule: ReturnType<typeof replayEvents> = replayEvents([], [], new Date());
   private pending?: ReweaveEvent;
   private skipped = new Set<ExerciseId>();
@@ -98,6 +115,10 @@ export class ReviewSessionController {
     this.sessionId = newId();
   }
 
+  get allEvents(): readonly ReweaveEvent[] {
+    return this.events;
+  }
+
   start(events: ReweaveEvent[], ids: ExerciseId[], limits: Partial<typeof DEFAULT_LIMITS> = {}) {
     if (this.pending) return;
     this.events = [...events];
@@ -105,8 +126,27 @@ export class ReviewSessionController {
     this.limits = limits;
     this.skipped.clear();
     this.lastCommitted = undefined;
+    this.roundStats = emptyRound();
+    this.screen = 'home';
     this.rebuild();
+    this.roundTotal = this.schedule.queue.length;
     if (!this.current) this.state = 'empty';
+  }
+
+  beginReview() {
+    if (this.pending || !this.current) return;
+    this.roundStats = emptyRound();
+    this.roundTotal = this.schedule.queue.length;
+    this.lastRoundSummary = undefined;
+    this.screen = 'review';
+  }
+
+  returnHome() {
+    if (this.pending) return;
+    if (this.roundStats.completed > 0 || this.roundStats.skipped > 0 || this.roundStats.flagged > 0) {
+      this.lastRoundSummary = { ...this.roundStats };
+    }
+    this.screen = 'home';
   }
 
   private rebuild(preferred?: ExerciseId) {
@@ -121,7 +161,15 @@ export class ReviewSessionController {
   private advance() {
     const itemId = this.schedule.queue[0];
     this.current = itemId ? { itemId, attemptId: this.newId() } : undefined;
-    this.state = itemId ? 'front' : 'done';
+    if (itemId) {
+      this.state = 'front';
+      return;
+    }
+    this.state = 'done';
+    if (this.screen === 'review') {
+      this.lastRoundSummary = { ...this.roundStats };
+      this.screen = 'home';
+    }
   }
 
   flip() {
@@ -130,6 +178,7 @@ export class ReviewSessionController {
 
   skip() {
     if (!this.current || (this.state !== 'front' && this.state !== 'back')) return;
+    this.roundStats.skipped++;
     this.skipped.add(this.current.itemId);
     this.schedule.queue.shift();
     this.advance();
@@ -149,6 +198,11 @@ export class ReviewSessionController {
   async flagAmbiguous(reason?: string) {
     if (!this.current || (this.state !== 'front' && this.state !== 'back')) return;
     await this.submit({ ...this.identity(this.current.itemId), type: 'flag_ambiguous', reason });
+  }
+
+  async resolveFlag(itemId: ExerciseId, targetEventId: string) {
+    if (this.pending) return;
+    await this.submit({ ...this.identity(itemId), type: 'resolve_flag', targetEventId });
   }
 
   async undo() {
@@ -176,12 +230,29 @@ export class ReviewSessionController {
     this.pending = undefined;
     this.events.push(event);
     if (event.type === 'undo') {
+      if (this.lastCommitted) {
+        this.roundStats.completed = Math.max(0, this.roundStats.completed - 1);
+        if (this.lastCommitted.rating === 1) this.roundStats.again = Math.max(0, this.roundStats.again - 1);
+        else this.roundStats.independent = Math.max(0, this.roundStats.independent - 1);
+      }
       this.lastCommitted = undefined;
       this.skipped.delete(event.itemId);
+      this.screen = 'review';
       this.rebuild(event.itemId);
       return;
     }
+    if (event.type === 'flag_ambiguous') {
+      this.roundStats.flagged++;
+    } else if (event.type === 'review') {
+      this.roundStats.completed++;
+      if (event.rating === 1) this.roundStats.again++;
+      else this.roundStats.independent++;
+    }
     this.rebuild();
+    if (event.type === 'resolve_flag') {
+      if (!this.current) this.state = 'empty';
+      return;
+    }
     if (event.type === 'review') {
       const { itemId, eventId, rating } = event;
       this.lastCommitted = { itemId, eventId, rating, due: this.schedule.items.get(itemId)!.card.due };
