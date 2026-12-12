@@ -1,4 +1,4 @@
-import { ItemView, MarkdownRenderer, Notice, setIcon, type WorkspaceLeaf } from 'obsidian';
+import { ItemView, MarkdownRenderer, Notice, setIcon, type ViewStateResult, type WorkspaceLeaf } from 'obsidian';
 import type Reweave from '../main';
 import type { ReviewRating } from '../domain/events';
 import { formatDueDate, formatInterval, type ReviewCardPresentation } from '../domain/review-session';
@@ -31,22 +31,26 @@ function iconButton(parent: HTMLElement, icon: string, label: string, action: ()
   return clickOnce(el, action);
 }
 
+function appendButtonIcon(parent: HTMLElement, icon: string) {
+  const ic = parent.createSpan('reweave-btn-icon');
+  setIcon(ic, icon);
+}
+
 function ghostButton(parent: HTMLElement, text: string, action: () => void, icon?: string) {
   const el = parent.createEl('button', { cls: 'reweave-ghost-btn' });
-  if (icon) {
-    const ic = el.createSpan('reweave-btn-icon');
-    setIcon(ic, icon);
-  }
+  if (icon) appendButtonIcon(el, icon);
   el.createSpan({ text });
   return clickOnce(el, action);
 }
 
 export class ReviewView extends ItemView {
+  navigation = true;
   private revision = 0;
   private audio?: HTMLAudioElement;
   private replay?: () => void;
   private autoplayAttempt?: string;
   private ready = false;
+  private syncingHistory = false;
 
   constructor(leaf: WorkspaceLeaf, private plugin: Reweave) {
     super(leaf);
@@ -55,6 +59,38 @@ export class ReviewView extends ItemView {
   getViewType() { return REWEAVE_VIEW_TYPE; }
   getDisplayText() { return 'Reweave'; }
   getIcon() { return 'layers'; }
+
+  getState(): Record<string, unknown> {
+    return { screen: this.plugin.session.screen };
+  }
+
+  async setState(state: unknown, result: ViewStateResult): Promise<void> {
+    await super.setState(state, result);
+    if (this.syncingHistory) return;
+    const screen = (state as { screen?: unknown } | null)?.screen;
+    const { session, refreshing } = this.plugin;
+    if (refreshing || session.state === 'submitting' || session.state === 'save-error') return;
+    if (screen === 'home' && session.screen !== 'home') {
+      session.returnHome();
+      this.plugin.redraw();
+    } else if (screen === 'review' && session.screen !== 'review' && session.current) {
+      session.beginReview();
+      this.plugin.redraw();
+    }
+  }
+
+  private async pushScreenHistory(screen: 'home' | 'review') {
+    if (!this.isMainTab() || this.syncingHistory) return;
+    this.syncingHistory = true;
+    try {
+      await this.leaf.setViewState(
+        { type: REWEAVE_VIEW_TYPE, active: true, state: { screen } },
+        { history: true },
+      );
+    } finally {
+      this.syncingHistory = false;
+    }
+  }
 
   private isMainTab() {
     return this.leaf.getRoot() === this.app.workspace.rootSplit;
@@ -114,7 +150,7 @@ export class ReviewView extends ItemView {
       if (state === 'front' && (key === ' ' || key === 'enter') &&
           !(event.target as Element).closest('button,a')) action = () => this.act('flip');
       if (state === 'back' && /^[1-4]$/.test(key)) action = () => this.act('rate', Number(key) as ReviewRating);
-      if (state === 'back' && key === 'r') action = this.replay;
+      if (key === 'r') action = this.replay;
     }
 
     if (!action) return;
@@ -125,16 +161,24 @@ export class ReviewView extends ItemView {
 
   private beginReview() {
     if (this.plugin.refreshing) return;
+    const prev = this.plugin.session.screen;
     this.plugin.session.beginReview();
     this.contentEl.focus();
     this.plugin.redraw();
+    if (prev !== 'review' && this.plugin.session.screen === 'review') {
+      void this.pushScreenHistory('review');
+    }
   }
 
   private returnHome() {
     if (this.plugin.refreshing) return;
+    const prev = this.plugin.session.screen;
     this.plugin.session.returnHome();
     this.contentEl.focus();
     this.plugin.redraw();
+    if (prev !== 'home' && this.plugin.session.screen === 'home') {
+      void this.pushScreenHistory('home');
+    }
   }
 
   private async resolveFlagItem(itemId: ExerciseId, eventId: string) {
@@ -175,7 +219,7 @@ export class ReviewView extends ItemView {
     }
 
     root.empty();
-    this.renderHeader(root, busy);
+    const modeSlot = this.renderHeader(root, busy);
 
     const stage = root.createDiv('reweave-stage');
     const inner = stage.createDiv('reweave-inner');
@@ -205,13 +249,16 @@ export class ReviewView extends ItemView {
       const card = await this.plugin.currentPresentation(current);
       if (revision !== this.revision) return;
 
+      if (modeSlot) this.renderHeaderMode(modeSlot, card.front);
+
       if (state === 'front') {
-        this.renderFrontStage(inner, card.front);
+        const audioSlot = this.renderFrontStage(inner, card.front, card.back.audioLinks.length > 0);
+        if (audioSlot) this.mountAudio(audioSlot, card, false);
         this.renderFrontFooter(footerInner);
       } else {
         const audioSlot = await this.renderBackStage(inner, card);
         if (revision !== this.revision) return;
-        this.mountAudio(audioSlot, card);
+        this.mountAudio(audioSlot, card, true);
         this.renderBackFooter(footerInner, card, schedule.items.get(current.itemId)!.card);
       }
       this.ready = true;
@@ -222,19 +269,21 @@ export class ReviewView extends ItemView {
       err.createDiv({ text: '词卡加载失败，请刷新同步或跳过本题' });
       footerInner.empty();
       const row = footerInner.createDiv('reweave-sub-actions');
-      ghostButton(row, '跳过 (S)', () => this.act('skip'));
-      ghostButton(row, '返回主页', () => this.returnHome());
+      ghostButton(row, '跳过 (S)', () => this.act('skip'), 'skip-forward');
+      ghostButton(row, '返回主页', () => this.returnHome(), 'arrow-left');
     }
   }
 
-  private renderHeader(root: HTMLElement, busy: boolean) {
+  private renderHeader(root: HTMLElement, busy: boolean): HTMLElement | undefined {
     const { session, refreshing } = this.plugin;
     const { screen, schedule, lastCommitted, roundTotal, roundStats } = session;
     const header = root.createDiv('reweave-header');
     const left = header.createDiv('reweave-header-left');
+    let modeSlot: HTMLElement | undefined;
 
     if (screen === 'review') {
-      ghostButton(left, '主页', () => this.returnHome(), 'arrow-left').disabled = refreshing || busy;
+      iconButton(left, 'home', '返回主页 (Esc)', () => this.returnHome()).disabled = refreshing || busy;
+      modeSlot = left.createSpan('reweave-header-mode');
       const doneInRound = roundStats.completed + roundStats.skipped + roundStats.flagged;
       const remaining = schedule.queue.length;
       left.createSpan({
@@ -271,6 +320,22 @@ export class ReviewView extends ItemView {
       const track = header.createDiv('reweave-progress-track');
       const fill = track.createDiv('reweave-progress-fill');
       fill.style.width = `${Math.round((doneInRound / roundTotal) * 100)}%`;
+    }
+    return modeSlot;
+  }
+
+  private renderHeaderMode(slot: HTMLElement, front: ReviewCardPresentation['front']) {
+    slot.empty();
+    const pill = slot.createSpan('reweave-header-pill');
+    if (front.kind === 'recognition') {
+      pill.setText('识义');
+      pill.setAttribute('title', '识义练习');
+      return;
+    }
+    pill.createSpan({ text: '双语境填空' });
+    if (front.prompt) {
+      pill.createSpan({ cls: 'reweave-header-prompt', text: ` · ${front.prompt}` });
+      pill.setAttribute('title', `双语境填空 · ${front.prompt}`);
     }
   }
 
@@ -335,6 +400,7 @@ export class ReviewView extends ItemView {
     panel.createDiv({ cls: 'reweave-muted', text: hint });
 
     const cta = panel.createEl('button', { cls: 'mod-cta reweave-primary-btn' });
+    appendButtonIcon(cta, stats.today.totalRemaining > 0 ? 'play' : 'check');
     cta.createSpan({ text: stats.today.totalRemaining > 0 ? '开始复习' : '今日已完成' });
     if (stats.today.totalRemaining > 0) cta.createEl('kbd', { text: 'Space' });
     cta.disabled = stats.today.totalRemaining === 0;
@@ -394,30 +460,33 @@ export class ReviewView extends ItemView {
       const actions = row.createDiv('reweave-flag-actions');
       ghostButton(actions, '打开原笔记', () => {
         void this.plugin.openSourceNote(item.notePath).catch(() => new Notice('无法打开原笔记'));
-      });
+      }, 'external-link');
       ghostButton(actions, '解除标疑', () => {
         void this.resolveFlagItem(item.itemId, item.eventId);
-      });
+      }, 'flag-off');
     }
   }
 
-  private renderFrontStage(inner: HTMLElement, front: ReviewCardPresentation['front']) {
+  private renderFrontStage(inner: HTMLElement, front: ReviewCardPresentation['front'], hasAudio: boolean): HTMLElement | undefined {
     const card = inner.createDiv('reweave-card-surface');
     if (front.kind === 'recognition') {
-      card.createDiv({ cls: 'reweave-kind-pill', text: '识义' });
       card.createEl('h2', { cls: 'reweave-headword', text: front.headword });
-      if (front.pronunciation) card.createDiv({ cls: 'reweave-pronunciation', text: front.pronunciation });
-      return;
+      if (!front.pronunciation && !hasAudio) return undefined;
+      const meta = card.createDiv('reweave-front-meta');
+      if (front.pronunciation) meta.createDiv({ cls: 'reweave-pronunciation', text: front.pronunciation });
+      return hasAudio ? meta.createDiv('reweave-audio-slot') : undefined;
     }
-    card.createDiv({ cls: 'reweave-kind-pill', text: `双语境填空 · ${front.prompt}` });
     const list = card.createDiv('reweave-sentence-list');
     for (const sentence of front.sentences) {
       const line = list.createDiv('reweave-sentence');
+      setIcon(line.createSpan('reweave-sentence-icon'), 'quote');
+      const text = line.createSpan('reweave-sentence-text');
       sentence.split('____').forEach((part, index) => {
-        if (index) line.createSpan({ cls: 'reweave-blank', text: '____' });
-        line.appendText(part);
+        if (index) text.createSpan({ cls: 'reweave-blank', text: '____' });
+        text.appendText(part);
       });
     }
+    return undefined;
   }
 
   private renderFrontFooter(footerInner: HTMLElement) {
@@ -429,13 +498,14 @@ export class ReviewView extends ItemView {
       });
     }
     const cta = footerInner.createEl('button', { cls: 'mod-cta reweave-primary-btn' });
+    appendButtonIcon(cta, 'eye');
     cta.createSpan({ text: '显示答案' });
     cta.createEl('kbd', { text: 'Space' });
     clickOnce(cta, () => this.act('flip'));
 
     const sub = footerInner.createDiv('reweave-sub-actions');
-    ghostButton(sub, '跳过 (S)', () => this.act('skip'));
-    ghostButton(sub, '标疑 (F)', () => this.act('flagAmbiguous'));
+    ghostButton(sub, '跳过 (S)', () => this.act('skip'), 'skip-forward');
+    ghostButton(sub, '标疑 (F)', () => this.act('flagAmbiguous'), 'flag');
   }
 
   private async renderBackStage(inner: HTMLElement, card: ReviewCardPresentation) {
@@ -453,14 +523,16 @@ export class ReviewView extends ItemView {
       for (const { original, answer, offset, translations } of back.revealedSentences) {
         const block = list.createDiv('reweave-revealed-item');
         const line = block.createDiv('reweave-sentence');
+        setIcon(line.createSpan('reweave-sentence-icon'), 'quote');
+        const text = line.createSpan('reweave-sentence-text');
         if (offset >= 0) {
-          line.appendText(original.slice(0, offset));
-          line.createEl('mark', { text: answer });
-          line.appendText(original.slice(offset + answer.length));
+          text.appendText(original.slice(0, offset));
+          text.createEl('mark', { text: answer });
+          text.appendText(original.slice(offset + answer.length));
         } else {
-          line.appendText(original);
+          text.appendText(original);
         }
-        for (const text of translations) block.createDiv({ cls: 'reweave-translation', text });
+        for (const item of translations) block.createDiv({ cls: 'reweave-translation', text: item });
       }
       surface.createEl('hr', { cls: 'reweave-divider' });
     }
@@ -483,8 +555,8 @@ export class ReviewView extends ItemView {
     }
 
     const sub = footerInner.createDiv('reweave-sub-actions');
-    ghostButton(sub, '跳过 (S)', () => this.act('skip'));
-    ghostButton(sub, '标疑 (F)', () => this.act('flagAmbiguous'));
+    ghostButton(sub, '跳过 (S)', () => this.act('skip'), 'skip-forward');
+    ghostButton(sub, '标疑 (F)', () => this.act('flagAmbiguous'), 'flag');
     ghostButton(sub, '打开原笔记', () => {
       void this.plugin.openSourceNote(card.back.notePath).catch(() => new Notice('无法打开原笔记'));
     }, 'external-link');
@@ -494,16 +566,16 @@ export class ReviewView extends ItemView {
     const error = this.plugin.session.state === 'save-error';
     const status = container.createDiv({ cls: error ? 'reweave-save is-error' : 'reweave-save' });
     status.createSpan({ text: error ? '本地保存失败，未丢失本次作答' : '正在保存…' });
-    if (error) ghostButton(status, '重试保存', () => this.act('retry'));
+    if (error) ghostButton(status, '重试保存', () => this.act('retry'), 'rotate-cw');
     container.prepend(status);
   }
 
-  private mountAudio(slot: HTMLElement, { attemptId, back }: ReviewCardPresentation) {
+  private mountAudio(slot: HTMLElement, { attemptId, back }: ReviewCardPresentation, allowAutoplay: boolean) {
     if (!back.audioLinks.length) return;
     const fail = (text: string) => {
       this.releaseAudio();
       slot.empty();
-      slot.createSpan({ cls: 'reweave-audio-missing', text: `${text}，可继续评分` });
+      slot.createSpan({ cls: 'reweave-audio-missing', text: `${text}，可继续作答` });
     };
     try {
       const file = back.audioLinks.map(link =>
@@ -514,15 +586,19 @@ export class ReviewView extends ItemView {
         if (this.audio === audio) fail('本地音频播放失败');
       };
       audio.onerror = failed;
-      const playBtn = ghostButton(slot, '播放 (R)', () => this.replay?.(), 'volume-2');
-      playBtn.addClass('reweave-audio-btn');
-      const labelEl = playBtn.querySelector('span:last-child');
+      const playBtn = slot.createEl('button', { cls: 'clickable-icon reweave-audio-btn' });
+      playBtn.setAttribute('aria-label', '播放发音 (R)');
+      playBtn.setAttribute('title', '播放发音 (R)');
+      appendButtonIcon(playBtn, 'volume-2');
+      playBtn.createEl('kbd', { text: 'R' });
+      clickOnce(playBtn, () => this.replay?.());
       this.replay = () => {
         audio.currentTime = 0;
-        if (labelEl) labelEl.textContent = '重播 (R)';
+        playBtn.setAttribute('aria-label', '重播发音 (R)');
+        playBtn.setAttribute('title', '重播发音 (R)');
         void audio.play().catch(failed);
       };
-      if (this.autoplayAttempt === attemptId && this.plugin.settings.autoplayAudio) {
+      if (allowAutoplay && this.autoplayAttempt === attemptId && this.plugin.settings.autoplayAudio) {
         this.autoplayAttempt = undefined;
         this.replay();
       }
