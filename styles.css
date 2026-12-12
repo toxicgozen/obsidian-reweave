@@ -3,6 +3,11 @@
   width: 100%;
 }
 
+/* Hide redundant native view-header on desktop (except stacked tabs) so Reweave's own header sits cleanly at top */
+body:not(.is-mobile) .workspace-tabs:not(.mod-stacked) .workspace-leaf-content[data-type="reweave-review-view"] > .view-header {
+  display: none;
+}
+
 /* 3-zone Grid shell: Header / Scrollable Stage / Docked Footer */
 .view-content.reweave-review {
   display: grid;
