@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import Reweave from '../src/main';
+import { loadSettings } from '../src/settings';
 import { exerciseIds } from '../src/domain/registry';
 import type { RegistryState } from '../src/domain/types';
 
@@ -23,6 +24,11 @@ const host = vi.hoisted(() => {
     cachedRead: async (note: File) => note.markdown,
     on: (event: 'rename', handler: typeof events.rename) => { events[event] = handler; },
     adapter: {
+      mkdir: async (path: string) => data.set(path, ''),
+      list: async (path: string) => {
+        const children = [...data.keys()].filter(key => key.slice(0, key.lastIndexOf('/')) === path);
+        return { files: children.filter(key => data.get(key)), folders: children.filter(key => !data.get(key)) };
+      },
       exists: async (path: string) => data.has(path),
       read: async (path: string) => data.get(path),
       write: async (path: string, text: string) => data.set(path, text),
@@ -46,6 +52,41 @@ vi.mock('obsidian', () => ({
   Notice: class { constructor(message: string) { host.notices.push(message); } },
   getAllTags: (cache: { tags: string[] }) => cache.tags,
 }));
+
+it('loads safe daily limits and preserves an explicit zero', () => {
+  expect(loadSettings({ dailyReviewLimit: -1, dailyNewLimit: 0.5 }))
+    .toMatchObject({ dailyReviewLimit: 200, dailyNewLimit: 20 });
+  expect(loadSettings({ dailyNewLimit: 0, dailyReviewLimit: 9 }))
+    .toMatchObject({ dailyNewLimit: 0, dailyReviewLimit: 9 });
+});
+
+it('persists one rating per double click and restores active exercises through the plugin API', async () => {
+  const plugin: Reweave = Reflect.construct(Reweave, []);
+  const now = new Date('2026-10-10T00:00:00Z');
+  host.file.markdown = 'To say something';
+  await plugin.onload();
+  await host.events.sync();
+  const [itemId] = (await plugin.loadSchedule(now)).queue;
+  if (!itemId) throw new Error('Expected an active exercise');
+  const sessionId = plugin.createSessionId();
+  const input = { itemId, sessionId, attemptId: 'a', prevEventId: null, rating: 3 } as const;
+  await Promise.all([plugin.recordReview(input, now), plugin.recordReview(input, now)]);
+  const { events } = await plugin.sessionStore.loadAllEvents();
+  expect(events).toHaveLength(1);
+  const review = events[0]!;
+  expect(review).toMatchObject(input);
+  await plugin.undoReview(sessionId, itemId, review.eventId, now);
+  await plugin.flagAmbiguous({ itemId, sessionId, reason: 'two answers' }, now);
+  expect((await plugin.loadSchedule(now)).queue).toEqual([]);
+  const flag = (await plugin.sessionStore.loadAllEvents()).events[2]!;
+  await plugin.resolveFlag(sessionId, itemId, flag.eventId, now);
+  const reloaded: Reweave = Reflect.construct(Reweave, []);
+  await reloaded.onload();
+  expect((await reloaded.loadSchedule(now)).queue).toEqual([itemId]);
+  reloaded.settings.dailyNewLimit = 0;
+  expect((await reloaded.loadSchedule(now)).queue).toEqual([]);
+  host.data.clear();
+});
 
 it('syncs read-only notes, preserves both IDs across edits and reloads, and reports a copy', async () => {
   const { file, files, events, data, notices } = host;

@@ -8,6 +8,8 @@ export interface ScopeConfig {
 }
 
 export interface PluginSettings {
+  dailyNewLimit: number;
+  dailyReviewLimit: number;
   scope: ScopeConfig;
   autoplayAudio: boolean;
   showPronunciation: boolean;
