@@ -132,3 +132,30 @@ it('formats FSRS intervals and UTC due dates', () => {
     .toEqual(['<1 分钟', '<1 分钟', '1 分钟', '10 分钟', '1 小时', '1 天', '4 天', '2 个月']);
   expect(formatDueDate(now)).toBe('2026-10-10');
 });
+
+it('returns to home with round summary when a round finishes, supports undo back into review, and resolves flags', async () => {
+  const { session, events } = setup();
+  expect(session.screen).toBe('home');
+  session.beginReview();
+  expect(session.screen).toBe('review');
+  session.flip();
+  await session.rate(3);
+  await session.flagAmbiguous('ambiguous');
+  session.skip();
+  expect(session.state).toBe('done');
+  expect(session.screen).toBe('home');
+  expect(session.lastRoundSummary).toEqual({ completed: 1, independent: 1, again: 0, skipped: 1, flagged: 1 });
+
+  // Undo immediately after round completion re-opens review on the undone card
+  await session.undo();
+  expect(session.screen).toBe('review');
+  expect(session.current?.itemId).toBe(ids[0]);
+  session.returnHome();
+  expect(session.screen).toBe('home');
+
+  // Resolving a flagged item from Home restores it to the queue without forcing review mode
+  const flagEvent = events.find(e => e.type === 'flag_ambiguous')!;
+  await session.resolveFlag(flagEvent.itemId, flagEvent.eventId);
+  expect(session.screen).toBe('home');
+  expect(session.schedule.queue).toContain(flagEvent.itemId);
+});
