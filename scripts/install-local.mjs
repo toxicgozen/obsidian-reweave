@@ -3,6 +3,7 @@ import { copyFile, mkdir, readFile, stat } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { manifest } from './version.mjs';
 
 const execFileAsync = promisify(execFile);
 const source = fileURLToPath(new URL('../', import.meta.url));
@@ -128,7 +129,6 @@ async function install() {
     throw new Error('用法：npm run install:vault -- ["<vault 根路径>"] [--no-reload]');
   }
 
-  const manifest = await readJson(join(source, 'manifest.json'));
   const { id: pluginId, version } = manifest;
 
   for (const name of files) {
