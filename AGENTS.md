@@ -1,5 +1,11 @@
 # Reweave Workspace Rules
 
+## Plugin versions
+
+- Before shipping changes to the plugin, run `npm version patch --no-git-tag-version` for fixes and refinements or `npm version minor --no-git-tag-version` for new features. Choose once per delivery. Rebuilding identical files keeps the version.
+- Commit `package.json`, `package-lock.json`, `manifest.json` and `versions.json` together. Run `npm run check:version` to verify them.
+- Deployment stops if installed files differ under the same version. Check which build is installed before replacing it. Report the copied version and the version read from the running plugin separately.
+
 ## Local Build, Install, and Reload
 
 - Whenever a task modifies plugin source (`src/**`), styles (`styles.css`), or plugin metadata (`manifest.json`), finish verification with `npm run typecheck` and `npm test`, then run `npm run deploy:local`.
