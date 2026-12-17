@@ -1,7 +1,7 @@
 {
   "id": "obsidian-reweave",
   "name": "Reweave",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "minAppVersion": "1.6.0",
   "description": "Index existing vocabulary notes for recognition and dual-context cloze practice.",
   "author": "Reweave contributors",

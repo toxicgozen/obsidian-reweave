@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 const source = fileURLToPath(new URL('../', import.meta.url));
-const files = ['manifest.json', 'main.js', 'styles.css'];
+const files = ['main.js', 'styles.css', 'manifest.json'];
 const localConfigPath = join(source, '.reweave-local.json');
 
 async function exists(p) {
@@ -91,22 +91,32 @@ async function resolveObsidianCli(localConfig) {
   return 'obsidian';
 }
 
-async function reloadPlugin(vaultPath, pluginId, localConfig) {
+async function reloadPlugin(vaultPath, pluginId, version, localConfig) {
   const cli = await resolveObsidianCli(localConfig);
-  const vaultName = basename(vaultPath);
-  try {
-    const { stdout, stderr } = await execFileAsync(
-      cli,
-      [`vault=${vaultName}`, 'plugin:reload', `id=${pluginId}`],
-      { timeout: 10000, windowsHide: true },
-    );
-    const out = [stdout, stderr].map(s => s?.trim()).filter(Boolean).join(' ');
-    console.log(`已触发 Obsidian 重载 (${vaultName} / ${pluginId})${out ? `: ${out}` : ''}`);
-    return true;
-  } catch (error) {
-    const reason = error?.stderr?.trim() || error?.stdout?.trim() || error?.message || String(error);
-    console.warn(`已复制文件，但自动重载 Obsidian 失败（请手动在 Obsidian 中重载插件）：${reason}`);
-    return false;
+  const invoke = (...args) => execFileAsync(cli, [`vault=${basename(vaultPath)}`, ...args], {
+    timeout: 10000, windowsHide: true,
+  });
+
+  await invoke('plugin:reload', `id=${pluginId}`);
+  const code = `'reweave-version=' + app.plugins.getPlugin(${JSON.stringify(pluginId)})?.manifest.version`;
+  const { stdout } = await invoke('eval', `code=${code}`);
+  const loaded = stdout.match(/reweave-version=([\w.-]+)/)?.[1];
+  if (loaded !== version) {
+    throw new Error(`已复制 ${version}，Obsidian 加载的版本为 ${loaded ?? '未知'}`);
+  }
+  console.log(`Obsidian 已加载 ${pluginId} ${loaded}`);
+}
+
+async function checkInstalledVersion(target, version) {
+  const previous = await readJson(join(target, 'manifest.json'));
+  if (previous?.version !== version) return;
+  for (const name of files) {
+    const installed = join(target, name);
+    if (!await exists(installed)) continue;
+    const next = await readFile(join(source, name));
+    if (!next.equals(await readFile(installed))) {
+      throw new Error(`${name} 已变化，版本号仍为 ${version}。请先核对已安装内容并按 patch 或 minor 升版。`);
+    }
   }
 }
 
@@ -119,7 +129,7 @@ async function install() {
   }
 
   const manifest = await readJson(join(source, 'manifest.json'));
-  const pluginId = manifest?.id || 'obsidian-reweave';
+  const { id: pluginId, version } = manifest;
 
   for (const name of files) {
     const file = await stat(join(source, name)).catch(() => null);
@@ -132,16 +142,17 @@ async function install() {
   const vault = await resolveVault(positional[0], localConfig, pluginId);
   const target = resolve(vault, '.obsidian', 'plugins', pluginId);
 
+  await checkInstalledVersion(target, version);
   await mkdir(target, { recursive: true });
   for (const name of files) {
     await copyFile(join(source, name), join(target, name));
   }
 
-  console.log(`已安装 ${pluginId} 到 ${target}`);
+  console.log(`已安装 ${pluginId} ${version} 到 ${target}`);
   console.log(`已复制 ${files.join(', ')}`);
 
   if (!noReload) {
-    await reloadPlugin(vault, pluginId, localConfig);
+    await reloadPlugin(vault, pluginId, version, localConfig);
   }
 }
 

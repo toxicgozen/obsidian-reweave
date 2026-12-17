@@ -1,9 +1,12 @@
 {
   "name": "obsidian-reweave",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "main": "main.js",
   "scripts": {
+    "version": "node scripts/version.mjs --sync",
+    "check:version": "node scripts/version.mjs",
+    "prebuild": "npm run check:version",
     "install:vault": "node scripts/install-local.mjs",
     "deploy:local": "npm run build && node scripts/install-local.mjs",
     "build": "node esbuild.config.mjs",
